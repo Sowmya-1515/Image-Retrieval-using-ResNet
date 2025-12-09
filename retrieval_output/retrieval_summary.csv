@@ -1,0 +1,6 @@
+,0
+mAP,0.5
+MRR,0.5
+Precision@K_mean,0.125
+Recall@K_mean,0.0010582010582010583
+Acc@1_mean,0.0

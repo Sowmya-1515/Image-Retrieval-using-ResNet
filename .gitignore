@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual envs
+venv/
+.env/
+.env.*
+
+# VS Code
+.vscode/
+
+# Data and heavy files (do not commit patient data)
+data/
+brats_slices_224/
+*.nii
+*.nii.gz
+*.dcm
+*.h5
+*.npz
+*.npy
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Model checkpoints & logs
+checkpoints/
+runs/
+logs/
+*.pth
+*.pt
+
+# macOS
+.DS_Store

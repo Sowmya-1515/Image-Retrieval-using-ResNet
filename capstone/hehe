@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+retrieval_metrics.py
+
+Compute retrieval metrics (Precision@k, Recall@k, AP, mAP, MRR, Accuracy@1) for an embedding memmap + metadata.
+
+Usage examples shown in the README / message.
+"""
+import argparse
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from PIL import Image
+import matplotlib.pyplot as plt
+import math
+import os
+
+# ---------------- helpers ----------------
+def infer_memmap_shape(memmap_path, n_paths, feat_dim_guess=2048):
+    bytesize = memmap_path.stat().st_size
+    for g in (feat_dim_guess, 2048, 1024, 512, 256, 128):
+        if bytesize % (4*g) == 0:
+            rows = bytesize // (4*g)
+            return int(rows), int(g)
+    if n_paths is not None:
+        return int(n_paths), int(feat_dim_guess)
+    raise RuntimeError("Cannot infer memmap shape. bytesize=%d" % bytesize)
+
+def load_paths(paths_file):
+    p = Path(paths_file)
+    lines = [l.strip() for l in p.read_text(encoding='utf-8').splitlines() if l.strip()]
+    return lines
+
+def l2_normalize(a, axis=1, eps=1e-12):
+    norms = np.linalg.norm(a, axis=axis, keepdims=True)
+    return a / (norms + eps)
+
+def cosine_sim(query_vecs, db_vecs):
+    # expects normalized rows
+    return query_vecs @ db_vecs.T
+
+def average_precision_at_r(relevance_vec):
+    # relevance_vec: 1D binary vector (1=relevant) ordered by retrieved rank
+    # AP: average of precision@i over ranks where relevance==1
+    relevant_positions = np.flatnonzero(relevance_vec)
+    if len(relevant_positions) == 0:
+        return 0.0
+    precisions = []
+    for pos in relevant_positions:
+        prec_at_pos = relevance_vec[:pos+1].sum() / float(pos+1)
+        precisions.append(prec_at_pos)
+    return float(np.mean(precisions))
+
+def make_grid(paths, out_png, thumb_size=128, cols=4):
+    imgs = []
+    for p in paths:
+        try:
+            im = Image.open(p).convert('RGB')
+            im = im.resize((thumb_size, thumb_size))
+            imgs.append(im)
+        except Exception:
+            # placeholder
+            imgs.append(Image.new('RGB', (thumb_size,thumb_size), (200,200,200)))
+    rows = math.ceil(len(imgs)/cols)
+    w = cols * thumb_size
+    h = rows * thumb_size
+    grid = Image.new('RGB', (w,h), color=(255,255,255))
+    for i, im in enumerate(imgs):
+        r = i // cols
+        c = i % cols
+        grid.paste(im, (c*thumb_size, r*thumb_size))
+    grid.save(out_png)
+
+# --------------- main logic ----------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--memmap', required=True)
+    ap.add_argument('--paths', required=True)
+    ap.add_argument('--meta', required=False, default=None)
+    ap.add_argument('--k', type=int, default=8)
+    ap.add_argument('--query_idx', type=int, default=None)
+    ap.add_argument('--query_image', default=None)
+    ap.add_argument('--eval_attr', default='tumor_size_bin', help='metadata column to use as relevance (exact match with query)')
+    ap.add_argument('--eval_first_n', type=int, default=None, help='evaluate metrics across the first N queries (if not set, only the single query is evaluated)')
+    ap.add_argument('--outdir', default='retrieval_out')
+    ap.add_argument('--thumb_size', type=int, default=128)
+    ap.add_argument('--cols', type=int, default=4)
+    args = ap.parse_args()
+
+    outdir = Path(args.outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    # load paths
+    paths = load_paths(args.paths)
+    N_paths = len(paths)
+
+    memmap_path = Path(args.memmap)
+    rows, feat_dim = infer_memmap_shape(memmap_path, N_paths)
+    feats_mm = np.memmap(str(memmap_path), dtype='float32', mode='r', shape=(rows, feat_dim))
+    feats = np.asarray(feats_mm[:rows,:], dtype='float32', order='C')
+
+    print(f"Loaded embeddings shape: {feats.shape}")
+    # normalize once
+    feats = l2_normalize(feats, axis=1)
+
+    # load metadata (optional)
+    meta = None
+    if args.meta:
+        try:
+            meta = pd.read_csv(args.meta)
+            # try align by basename -> add column 'fname'
+            def get_name(r):
+                for c in ('image_path','filename','fname'):
+                    if c in meta.columns:
+                        return Path(str(r[c])).name if pd.notna(r[c]) else ''
+                # fallback: try first column with path-like string
+                for c in meta.columns:
+                    if isinstance(r[c], str) and '/' in r[c]:
+                        return Path(r[c]).name
+                return ''
+            # ensure 'fname' exists
+            if 'fname' not in meta.columns:
+                meta['fname'] = meta.apply(lambda r: Path(str(r.get('image_path',''))).name if pd.notna(r.get('image_path','')) else '', axis=1)
+            print("Loaded metadata rows:", len(meta))
+        except Exception as e:
+            print("Warning: could not load metadata:", e)
+            meta = None
+
+    # determine query index
+    if args.query_idx is None and args.query_image is None:
+        print("No query specified: defaulting to index 0")
+        q_indices = [0]
+    elif args.eval_first_n is not None:
+        q_indices = list(range(min(args.eval_first_n, rows)))
+    elif args.query_idx is not None:
+        q_indices = [args.query_idx]
+    else:
+        # resolve image path to index
+        qimg = Path(args.query_image).name
+        matches = [i for i,p in enumerate(paths) if Path(p).name == qimg]
+        if len(matches)==0:
+            raise SystemExit(f"Query image {qimg} not found in paths file.")
+        q_indices = [matches[0]]
+
+    K = args.k
+
+    per_query_records = []
+    mrr_list = []
+    ap_list = []
+    prec_at_k_list = []
+    recall_at_k_list = []
+    acc1_list = []
+
+    for q_idx in q_indices:
+        q_vec = feats[q_idx:q_idx+1,:]  # (1,D)
+        sims = (feats @ q_vec.T).squeeze()  # cosine similarities
+        # exclude self at rank=0 if query is in DB; but often you want to include. We'll include but note both cases.
+        order = np.argsort(-sims)  # descending
+        # ensure top-k excludes the query itself if desired; for now include (gives perfect sim=1 at rank 1)
+        topk = order[:K+1]  # we will handle duplicate self
+        topk = [int(i) for i in topk if int(i) != int(q_idx)]
+        topk = topk[:K]
+        topk_paths = [paths[i] for i in topk]
+        topk_sims = [float(sims[i]) for i in topk]
+
+        # ground truth relevance vector: based on eval_attr in metadata
+        relevance = np.zeros(len(topk), dtype=int)
+        total_relevant_in_db = None
+        query_attr_val = None
+        if meta is not None and args.eval_attr in meta.columns:
+            # align meta by fname or image_path
+            # build name->row map for meta
+            meta_map = {}
+            # prefer 'fname' column if present
+            if 'fname' in meta.columns:
+                for _,r in meta.iterrows():
+                    try:
+                        fn = r['fname']
+                    except Exception:
+                        fn = Path(str(r.get('image_path',''))).name
+                    if pd.isna(fn): continue
+                    if fn not in meta_map:
+                        meta_map[fn] = r
+            else:
+                for _,r in meta.iterrows():
+                    fn = Path(str(r.get('image_path',''))).name
+                    if fn not in meta_map:
+                        meta_map[fn] = r
+            # get query value
+            qname = Path(paths[q_idx]).name
+            if qname in meta_map:
+                query_attr_val = meta_map[qname].get(args.eval_attr, None)
+            # compute relevance
+            rel_count_total = 0
+            for i, idx in enumerate(topk):
+                fn = Path(paths[idx]).name
+                if fn in meta_map:
+                    val = meta_map[fn].get(args.eval_attr, None)
+                    # treat NaN as not relevant
+                    if (pd.isna(query_attr_val) and pd.isna(val)):
+                        relevance[i] = 1
+                        rel_count_total += 1
+                    elif query_attr_val == val and (not pd.isna(val)):
+                        relevance[i] = 1
+                        rel_count_total += 1
+            # count total relevant in DB (use meta_map)
+            if query_attr_val is not None:
+                total_relevant_in_db = sum(1 for v in meta_map.values() if v.get(args.eval_attr, None) == query_attr_val)
+        else:
+            # fallback: if no metadata or attribute, use 'label' column if available in meta (exact match)
+            if meta is not None and 'label' in meta.columns:
+                meta_map = { Path(str(r['image_path'])).name:r for _,r in meta.iterrows() if pd.notna(r.get('image_path')) }
+                qname = Path(paths[q_idx]).name
+                query_attr_val = meta_map.get(qname, {}).get('label', None)
+                rel_count_total = 0
+                for i, idx in enumerate(topk):
+                    fn = Path(paths[idx]).name
+                    val = meta_map.get(fn, {}).get('label', None)
+                    if query_attr_val is not None and val == query_attr_val:
+                        relevance[i] = 1
+                        rel_count_total += 1
+                total_relevant_in_db = sum(1 for v in meta_map.values() if v.get('label', None) == query_attr_val)
+            else:
+                # cannot compute relevance without metadata
+                relevance = None
+
+        # compute AP, precision@k, recall@k, MRR, accuracy@1
+        if relevance is None:
+            ap = None
+            prec_at_k = None
+            recall_at_k = None
+            rr = None
+            acc1 = None
+        else:
+            ap = average_precision_at_r(relevance)
+            prec_at_k = float(relevance.sum()) / float(len(relevance)) if len(relevance)>0 else 0.0
+            if total_relevant_in_db is None or total_relevant_in_db==0:
+                recall_at_k = None
+            else:
+                recall_at_k = float(relevance.sum()) / float(total_relevant_in_db)
+            # reciprocal rank: first relevant position (1-based)
+            rel_pos = np.flatnonzero(relevance)
+            if rel_pos.size==0:
+                rr = 0.0
+            else:
+                rr = 1.0 / (rel_pos[0] + 1)
+            acc1 = 1 if (len(relevance)>0 and relevance[0]==1) else 0
+
+        # save per-query
+        per_query_records.append({
+            "query_idx": int(q_idx),
+            "query_path": paths[q_idx],
+            "query_attr_val": str(query_attr_val) if query_attr_val is not None else '',
+            "topk_indices": ",".join(str(int(i)) for i in topk),
+            "topk_paths": "|".join(topk_paths),
+            "topk_sims": "|".join(f"{s:.4f}" for s in topk_sims),
+            "relevance_vec": None if relevance is None else "|".join(str(int(x)) for x in relevance),
+            "AP": ap,
+            "Precision@K": prec_at_k,
+            "Recall@K": recall_at_k,
+            "RR": rr,
+            "Acc@1": acc1
+        })
+        if ap is not None:
+            ap_list.append(ap)
+        if rr is not None:
+            mrr_list.append(rr)
+        if prec_at_k is not None:
+            prec_at_k_list.append(prec_at_k)
+        if recall_at_k is not None:
+            recall_at_k_list.append(recall_at_k)
+        if acc1 is not None:
+            acc1_list.append(acc1)
+
+        # save query grid for first (or only) query
+        if len(q_indices)==1:
+            qout_png = outdir / f"retrieval_q{q_idx}_top{K}.png"
+            make_grid([paths[q_idx]] + topk_paths, qout_png, thumb_size=args.thumb_size, cols=args.cols)
+            print("Saved result grid to:", qout_png)
+
+    # aggregate metrics
+    results_df = pd.DataFrame(per_query_records)
+    results_df.to_csv(Path(outdir)/"retrieval_per_query.csv", index=False)
+
+    summary = {}
+    if len(ap_list)>0:
+        summary['mAP'] = float(np.mean(ap_list))
+    if len(mrr_list)>0:
+        summary['MRR'] = float(np.mean(mrr_list))
+    if len(prec_at_k_list)>0:
+        summary['Precision@K_mean'] = float(np.mean(prec_at_k_list))
+    if len(recall_at_k_list)>0:
+        summary['Recall@K_mean'] = float(np.mean(recall_at_k_list))
+    if len(acc1_list)>0:
+        summary['Acc@1_mean'] = float(np.mean(acc1_list))
+
+    print("\nSummary metrics:")
+    for k,v in summary.items():
+        print(f"  {k}: {v:.4f}")
+
+    # write summary file
+    pd.Series(summary).to_csv(Path(outdir)/"retrieval_summary.csv")
+
+    print("Per-query CSV saved to:", Path(outdir)/"retrieval_per_query.csv")
+    print("Done.")
+
+if __name__ == "__main__":
+    main()
